@@ -412,7 +412,8 @@ function portableGarminWorkouts(rows, program) {
     const exercises = [...new Set(mapping)].filter(position => position >= 0).map(position => {
       const slot = program.days[day][position];
       const movement = row.performed?.[position] || describeMovement(slot, row.variants?.[position]);
-      return { position, slotId: slot.id, movement };
+      const slotIds = [...new Set([slot, ...slot.variants].flatMap(item => [item.id, ...(item.previousIds || [])]))].sort();
+      return { position, slotId: slot.id, movement, slotIds };
     });
     return { id, date, day, updatedAt: updatedAt || 0, startedAt: garminStart(row), initialRest, sets, mapping, exercises, garminActivityId };
   });
@@ -437,7 +438,7 @@ function portableExerciseNotes(record, program) {
     const [day, position] = key.split('-').map(Number);
     const slot = program.days[day][position];
     const ids = [slot, ...slot.variants].flatMap(move => [move.id, ...(move.previousIds || [])]);
-    return { day, slotIds: [...new Set(ids)], text, updatedAt: stamps[key] };
+    return { day, slotIds: [...new Set(ids)].sort(), text, updatedAt: stamps[key] };
   });
 }
 
@@ -462,7 +463,7 @@ function legacyGarminBackup(document, fail) {
     notes: portableExerciseNotes(document.snapshot, program) };
 }
 
-function unpackGarminBackup(document, program) {
+function unpackGarminBackup(document, program, allowMissing = false) {
   const fail = () => { throw new Error('Выберите JSON с резервной копией тренировок и заметок.'); };
   if (document?.format === backupFormat && document.version === 1) document = legacyGarminBackup(document, fail);
   if (!isObject(document) || document.format !== garminBackupFormat || document.version !== 1 ||
@@ -471,18 +472,37 @@ function unpackGarminBackup(document, program) {
   const movementIndexes = program.days.map(day => new Map(day.flatMap((slot, position) =>
     [slot, ...slot.variants].flatMap((move, variant) =>
       [move.id, ...(move.previousIds || [])].map(id => [id, { position, variant }])))));
-  const rows = document.workouts.map(row => {
-    if (!isObject(row) || !Number.isInteger(row.day) || !movementIndexes[row.day] ||
+  const unavailable = new Set();
+  const titleBase = value => String(value || '').toLocaleLowerCase('ru').split(/\s+[—–-]\s+/u)[0].trim();
+  function byTitle(row, entry) {
+    const name = titleBase(entry.movement.title);
+    const matches = program.days[row.day].flatMap((slot, position) =>
+      name && titleBase(slot.title) === name ? [{ position, variant: 0 }] : []);
+    if (matches.length === 1) return matches[0];
+  }
+  const rows = document.workouts.flatMap(row => {
+    if (!isObject(row) || !Number.isInteger(row.day) ||
         !Array.isArray(row.exercises) || !Array.isArray(row.mapping)) fail();
     const movements = movementIndexes[row.day];
+    if (!movements) {
+      if (!allowMissing) fail();
+      unavailable.add(`workout:${row.id}`);
+      return [];
+    }
     const positions = new Map();
     const variants = [];
     const performed = [];
     for (const entry of row.exercises) {
       if (!isObject(entry) || !Number.isInteger(entry.position) || entry.position < 0 || positions.has(entry.position) ||
           typeof entry.slotId !== 'string' || !isObject(entry.movement) || typeof entry.movement.id !== 'string') fail();
-      const target = movements.get(entry.movement.id) || movements.get(entry.slotId);
-      if (!target) throw new Error('В текущей версии программы нет упражнения из файла Garmin.');
+      const aliases = Array.isArray(entry.slotIds) ? entry.slotIds : [];
+      const target = movements.get(entry.movement.id) || movements.get(entry.slotId) ||
+        aliases.map(id => movements.get(id)).find(Boolean) || byTitle(row, entry);
+      if (!target) {
+        if (!allowMissing) throw new Error('В текущей версии программы нет упражнения из файла Garmin.');
+        unavailable.add(`workout:${row.id}`);
+        return [];
+      }
       positions.set(entry.position, target.position);
       variants[target.position] = target.variant;
       performed[target.position] = entry.movement;
@@ -492,24 +512,29 @@ function unpackGarminBackup(document, program) {
       if (!positions.has(position)) fail();
       return positions.get(position);
     });
-    return { ...row, mapping, variants, performed };
+    return [{ ...row, mapping, variants, performed }];
   });
   const notes = {};
   const noteUpdatedAt = {};
   if (!Array.isArray(document.notes ?? [])) fail();
   for (const note of document.notes ?? []) {
-    if (!isObject(note) || !Number.isInteger(note.day) || !movementIndexes[note.day] ||
+    if (!isObject(note) || !Number.isInteger(note.day) ||
         !Array.isArray(note.slotIds) || !note.slotIds.length || note.slotIds.length > 121 ||
         note.slotIds.some(id => typeof id !== 'string' || !/^[\w-]{1,60}$/.test(id)) ||
         typeof note.text !== 'string' || note.text.length > exerciseNoteLimit ||
         !Number.isSafeInteger(note.updatedAt) || note.updatedAt < 0) fail();
-    const target = note.slotIds.map(id => movementIndexes[note.day].get(id)).find(Boolean);
-    if (!target) throw new Error('В текущей версии программы нет упражнения из файла заметок.');
+    const target = note.slotIds.map(id => movementIndexes[note.day]?.get(id)).find(Boolean);
+    if (!target) {
+      if (!allowMissing) throw new Error('В текущей версии программы нет упражнения из файла заметок.');
+      unavailable.add(`note:${note.day}:${note.slotIds[0]}`);
+      continue;
+    }
     const key = `${note.day}-${target.position}`;
-    if (Object.hasOwn(notes, key) && noteUpdatedAt[key] > note.updatedAt) continue;
+    if (Object.hasOwn(notes, key) && (noteUpdatedAt[key] > note.updatedAt ||
+        (noteUpdatedAt[key] === note.updatedAt && !notes[key] && note.text))) continue;
     notes[key] = note.text;
     noteUpdatedAt[key] = note.updatedAt;
   }
   return { imported: cleanGarminRows(rows, program, fail), garminDeleted: cleanGarminDeleted(document.deleted ?? [], fail),
-    notes, noteUpdatedAt };
+    notes, noteUpdatedAt, unavailable };
 }

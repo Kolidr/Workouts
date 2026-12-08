@@ -53,8 +53,9 @@ function portableSyncRecord(record) {
 
 async function cloudRecords(record, settings = cloud.settings) {
   const raw = await syncFetch(syncPath(record.program), settings);
-  const normalized = unpackGarminBackup(raw, record.program);
+  const normalized = unpackGarminBackup(raw, record.program, true);
   const portable = portableSyncRecord({ ...normalized, program: record.program });
+  portable.unavailable = normalized.unavailable;
   portable.checks = (raw.checks || []).flatMap(row => {
     const local = localSetCheck(row, record.program);
     return local ? [{ ...row, movementId: local.movementId }] : [];
@@ -98,7 +99,7 @@ function syncOrder(entry, existing) {
 
 function syncDifference(left, right) {
   const known = syncEntries(right);
-  return [...syncEntries(left).values()].filter(entry => syncOrder(entry, known.get(entry.key)) > 0);
+  return [...syncEntries(left).values()].filter(entry => !right.unavailable?.has(entry.key) && syncOrder(entry, known.get(entry.key)) > 0);
 }
 
 function selectedSyncArchive(program, entries) {
@@ -235,7 +236,8 @@ function queueCloudSync(manual = false) {
         render(false);
       }
       const time = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' }).format(new Date());
-      showSyncStatus(`Синхронизировано в ${time}`);
+      const remaining = remote.unavailable.size;
+      showSyncStatus(`Синхронизировано в ${time}${remaining ? `. Нужна актуальная программа для записей: ${remaining}.` : ''}`);
       if (manual) announce('Данные синхронизированы.');
     } catch (error) {
       showSyncStatus(`Синхронизация ожидает повтора. ${error.message}`);
