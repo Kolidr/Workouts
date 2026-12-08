@@ -259,6 +259,7 @@ function garminConnectPanel() {
   return `<section class="import-receipt" aria-labelledby="cloud-garmin-heading">
     <h2 id="cloud-garmin-heading">Тренировки из Garmin Connect</h2>
     <div class="sync-action-row">${button('Обновить список', 'cloud-garmin-refresh', 'secondary')}
+      ${button('Заменить ключ Garmin', 'cloud-garmin-key', 'quiet')}
       ${cloud.next !== null ? button('Более ранние', 'cloud-garmin-more', 'quiet') : ''}</div>
     ${cloud.activityError ? `<p role="status">${escapeText(cloud.activityError)}</p>` :
       cloud.loaded && !cloud.activities.length ? '<p>В этом списке пока нет силовых тренировок.</p>' : ''}
@@ -269,6 +270,40 @@ function garminConnectPanel() {
         ${known ? '<span>В истории</span>' : button('Проверить и загрузить', 'cloud-load-garmin', 'secondary', `data-record="${row.id}"`)}</li>`;
     }).join('')}</ul>` : ''}
   </section>`;
+}
+
+function openGarminKeySettings() {
+  openDialog('Ключ Garmin Connect', `<form id="garmin-key-form" class="cloud-form" autocomplete="off">
+    <p>Вставьте новый личный ключ Garmin. Он будет проверен и сохранён для всех подключённых устройств.</p>
+    <label for="garmin-personal-key">Новый ключ<input id="garmin-personal-key" type="password"
+      minlength="16" maxlength="512" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+    <button class="button primary" type="submit">Проверить и сохранить</button>
+  </form>`);
+}
+
+async function saveGarminKey(form) {
+  if (cloud.busy || !cloud.settings) return;
+  const field = form.querySelector('#garmin-personal-key');
+  const submit = form.querySelector('[type=submit]');
+  const key = field.value.trim();
+  field.value = '';
+  if (!/^[\x21-\x7e]{16,512}$/.test(key)) {
+    announce('Введите новый личный ключ Garmin.');
+    return;
+  }
+  submit.disabled = true;
+  cloud.busy = true;
+  try {
+    await syncFetch('/garmin/key', cloud.settings, { key });
+    dialog.close();
+    announce('Новый ключ Garmin сохранён.');
+    await listGarminActivities(false);
+  } catch (error) {
+    announce(error.message);
+  } finally {
+    cloud.busy = false;
+    submit.disabled = false;
+  }
 }
 
 async function listGarminActivities(append) {

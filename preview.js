@@ -944,6 +944,9 @@ document.addEventListener('click', async event => {
     case 'cloud-review':
       await reviewCloudSync();
       return;
+    case 'cloud-garmin-key':
+      if (cloud.settings) openGarminKeySettings();
+      return;
     case 'cloud-garmin-refresh': case 'cloud-garmin-more':
       await listGarminActivities(action === 'cloud-garmin-more');
       return;
@@ -1294,6 +1297,11 @@ window.addEventListener('pageshow', () => {
 });
 
 dialog.addEventListener('submit', async event => {
+  if (event.target.id === 'garmin-key-form') {
+    event.preventDefault();
+    await saveGarminKey(event.target);
+    return;
+  }
   if (event.target.id === 'cloud-settings-form' || event.target.id === 'cloud-review-form') {
     event.preventDefault();
     if (event.target.id === 'cloud-settings-form') await saveCloudSettings(event.target);
