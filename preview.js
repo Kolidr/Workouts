@@ -406,9 +406,25 @@ function garminWorkouts() {
   </section>`;
 }
 
-function autoMap(draft) {
-  const recipe = days[draft.day].flatMap((item, index) => Array(setCount(item)).fill(index));
-  draft.mapping = draft.sets.map((_, index) => recipe[index] ?? -1);
+function initialOptionalFitSets(draft, useMapping = false) {
+  const day = days[draft.day];
+  const planned = day.reduce((total, item) => total + setCount(item), 0);
+  const extra = day.filter(item => item.optional).length === 1 && draft.sets.length === planned + 1;
+  return day.map((item, index) => item.optional && (useMapping
+    ? draft.mapping.filter(slot => slot === index).length > setCount(item)
+    : extra));
+}
+
+function autoMap(draft, from = 0) {
+  const recipe = days[draft.day].slice(from).flatMap((item, index) => {
+    const extra = Number(item.optional && Boolean(draft.optionalFitSets[index + from]));
+    return Array(setCount(item) + extra).fill(index + from);
+  });
+  let next = 0;
+  draft.mapping = draft.sets.map((_, index) => {
+    const assigned = draft.mapping[index];
+    return assigned >= 0 && assigned < from ? assigned : recipe[next++] ?? -1;
+  });
 }
 
 function fitSetKind(draft, position) {
@@ -457,6 +473,16 @@ function editableSet(draft, position, index) {
 
 function review(draft, expanded = new Set()) {
   const programDay = days[draft.day];
+  const optionalCounts = programDay.map((item, index) => {
+    if (!item.optional) return '';
+    const extra = draft.optionalFitSets[index];
+    const planned = setCount(item);
+    return `<label for="fit-count-${index}">${escapeText(movementAt(draft.day, index, draft.variants[index]).title)}
+      <select id="fit-count-${index}" data-fit-count="${index}">
+        <option value="0" ${extra ? '' : 'selected'}>${nameForSets(planned)}</option>
+        <option value="1" ${extra ? 'selected' : ''}>${nameForSets(planned + 1)}</option>
+      </select></label>`;
+  }).join('');
   const groups = [...programDay.map((_, index) => ({
     item: movementAt(draft.day, index, draft.variants[index]), index
   })), { item: null, index: -1 }];
@@ -483,6 +509,7 @@ function review(draft, expanded = new Set()) {
   }).join('');
   return `<section class="review">
     <div class="review-header"><h2>Проверка подходов</h2><span>${assigned} из ${draft.sets.length} распределено</span></div>
+    ${optionalCounts ? `<div class="import-fields">${optionalCounts}</div>` : ''}
     <p class="intro">Выберите выполненный вариант. Раскройте упражнение, чтобы изменить подходы, вес, повторения и отдых.</p>
     <div class="review-list">${rows}</div>
     <div class="import-actions">${button(draft.editing ? 'Сохранить изменения' : 'Подтвердить тренировку',
@@ -1105,7 +1132,8 @@ document.addEventListener('click', async event => {
       if (!workout) return;
       state.fileRequest++;
       state.importError = '';
-      state.draft = { ...structuredClone(workout), program: 'current', editing: true };
+      state.draft = { ...structuredClone(workout), program: 'current', editing: true,
+        optionalFitSets: initialOptionalFitSets(workout, true) };
       break;
     }
     case 'cancel-fit-edit':
@@ -1301,9 +1329,21 @@ app.addEventListener('change', async event => {
     draft.day = target.value === '' ? null : Number(target.value);
     if (draft.day !== null) {
       draft.variants = days[draft.day].map((_, index) => selectedVariant(draft.day, index));
+      draft.optionalFitSets = initialOptionalFitSets(draft);
       autoMap(draft);
     }
     document.querySelector('#import-review').innerHTML = draft.day === null ? '' : review(draft);
+  } else if (target.dataset.fitCount !== undefined) {
+    const draft = state.draft;
+    const slot = Number(target.dataset.fitCount);
+    if (!validateSetFields()) {
+      target.value = draft.optionalFitSets[slot] ? '1' : '0';
+      return;
+    }
+    draft.optionalFitSets[slot] = target.value === '1';
+    autoMap(draft, slot);
+    refreshReview();
+    document.getElementById(target.id)?.focus({ preventScroll: true });
   } else if (target.dataset.fitField) {
     if (!target.validity.valid || target.validity.badInput) return;
     const set = state.draft.sets[Number(target.dataset.position)];
