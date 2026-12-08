@@ -356,6 +356,7 @@ function garmin() {
   const editing = draft?.editing;
   return `<section class="page transfer" ${editing ? '' : 'data-file-drop="fit-file"'}>
     <h1>${editing ? 'Редактировать тренировку Garmin' : 'Импорт Garmin'}</h1>
+    ${!draft ? garminConnectPanel() : ''}
     ${editing ? '' : `<p class="intro">Перетащите FIT-файл тренировки или выберите его.</p>
     <div class="file-panel">
       <div class="file-icon">${icon('file')}</div>
@@ -366,6 +367,7 @@ function garmin() {
     </div>`}
     ${state.importError ? `<p class="error" role="alert">${escapeText(state.importError)}</p>` : ''}
     ${draft ? `
+      <div class="sync-action-row">${button('Отменить черновик', 'cancel-fit-edit', 'quiet')}</div>
       <div class="import-fields">
         ${editing ? `<label for="fit-date">Дата тренировки
           <input id="fit-date" type="date" value="${draft.date}" required>
@@ -483,15 +485,14 @@ function review(draft, expanded = new Set()) {
     <div class="review-list">${rows}</div>
     <div class="import-actions">${button(draft.editing ? 'Сохранить изменения' : 'Подтвердить тренировку',
       'confirm-fit', 'primary', draft.sets.length ? '' : 'disabled')}
-      ${button('Распределить заново', 'reset-fit', 'secondary')}
-      ${draft.editing ? button('Отмена', 'cancel-fit-edit', 'quiet') : ''}</div>
+      ${button('Распределить заново', 'reset-fit', 'secondary')}</div>
   </section>`;
 }
 
 function dataScreen() {
   return `<section class="page transfer">
     <h1>Данные</h1>
-    <p class="intro">Переносите тренировки Garmin и заметки к упражнениям с помощью JSON.</p>
+    ${state.program ? syncDataPanel() : ''}
     ${state.program ? `<div class="data-panel"><div><h2>Выгрузить тренировки и заметки</h2><p>Скачайте резервную копию или перетащите кнопку выгрузки.</p></div>
       ${button('Выгрузить', 'backup', 'secondary', 'draggable="true"')}</div>
     <div class="data-panel" data-file-drop="garmin-backup-file"><div><h2>Восстановить тренировки и заметки</h2>
@@ -562,6 +563,7 @@ function render(scroll = true) {
   if (scroll) window.scrollTo(0, 0);
   setupVideo();
   if (state.screen === 'data' && state.program) refreshTechniqueStatus();
+  if (state.screen === 'garmin' && !state.draft && !cloud.loaded) listGarminActivities(false);
 }
 
 function openDialog(title, content, className = '') {
@@ -589,11 +591,11 @@ function announce(message) {
   noticeTimer = setTimeout(() => { notice.hidden = true; }, 4300);
 }
 
-function loadDraft(workout) {
+function loadDraft(workout, programSelected = false) {
   state.importError = '';
-  state.draft = { ...workout, program: '', day: null, mapping: [], variants: [] };
+  state.draft = { ...workout, program: programSelected ? 'current' : '', day: null, mapping: [], variants: [] };
   render(false);
-  document.querySelector('#fit-program').focus();
+  document.querySelector(programSelected ? '#fit-day' : '#fit-program').focus();
 }
 
 function updatePlan(action, index) {
@@ -741,13 +743,14 @@ async function readGarminBackup(file) {
   }
 }
 
-async function commitGarmin(incoming) {
+async function commitGarmin(incoming, send = true) {
   if (state.busy) return false;
   state.busy = true;
   const before = { imported: state.imported, garminDeleted: state.garminDeleted, notes: state.notes, noteUpdatedAt: state.noteUpdatedAt };
   Object.assign(state, mergeGarmin(before, incoming), mergeExerciseNotes(before, incoming));
   try {
     await saveLocal();
+    if (send) scheduleCloudSend();
     return true;
   } catch {
     Object.assign(state, before);
@@ -932,6 +935,21 @@ document.addEventListener('click', async event => {
   if (!control) return;
   const { action, index } = control.dataset;
   switch (action) {
+    case 'cloud-settings':
+      if (state.program) openCloudSettings();
+      return;
+    case 'cloud-disconnect':
+      try { await disconnectCloud(); } catch { announce('Не удалось отключить синхронизацию.'); }
+      return;
+    case 'cloud-review':
+      await reviewCloudSync();
+      return;
+    case 'cloud-garmin-refresh': case 'cloud-garmin-more':
+      await listGarminActivities(action === 'cloud-garmin-more');
+      return;
+    case 'cloud-load-garmin':
+      await loadGarminActivity(control.dataset.record);
+      return;
     case 'programs': case 'days': case 'workout': case 'garmin': case 'data':
       if (action === 'workout' && state.screen === 'workout') return;
       state.screen = action;
@@ -1076,7 +1094,7 @@ document.addEventListener('click', async event => {
       const dateField = document.querySelector('#fit-date');
       const initialRestField = document.querySelector('#fit-initial-rest');
       if ((dateField && !dateField.reportValidity()) || (initialRestField && !initialRestField.reportValidity())) return;
-      const { id, day, mapping, variants } = workout;
+      const { id, day, mapping, variants, garminActivityId } = workout;
       const date = dateField?.value ?? workout.date;
       if (!validGarminDate(date)) return;
       const initialRest = initialRestField ? (initialRestField.value ? initialRestField.valueAsNumber : null) : workout.initialRest;
@@ -1084,7 +1102,7 @@ document.addEventListener('click', async event => {
       const previous = workout.editing && state.imported.find(row => row.id === id && row.day === day);
       const performed = days[day].map((slot, index) =>
         (previous?.variants?.[index] === variants[index] && previous?.performed?.[index]) || describeMovement(slot, variants[index]));
-      const row = { id, date, day, mapping, variants, performed, sets, initialRest, startedAt: garminStart(workout),
+      const row = { id, date, day, mapping, variants, performed, sets, initialRest, garminActivityId, startedAt: garminStart(workout),
         updatedAt: garminChangeTime(id) };
       control.disabled = true;
       if (await commitGarmin({ imported: [row] })) {
@@ -1099,7 +1117,7 @@ document.addEventListener('click', async event => {
       await exportGarmin();
       return;
     case 'confirm-garmin-restore':
-      if (state.pendingGarmin && await commitGarmin(state.pendingGarmin)) {
+      if (state.pendingGarmin && await commitGarmin(state.pendingGarmin, false)) {
         state.pendingGarmin = null;
         dialog.close();
         announce('Тренировки и заметки синхронизированы.');
@@ -1276,6 +1294,12 @@ window.addEventListener('pageshow', () => {
 });
 
 dialog.addEventListener('submit', async event => {
+  if (event.target.id === 'cloud-settings-form' || event.target.id === 'cloud-review-form') {
+    event.preventDefault();
+    if (event.target.id === 'cloud-settings-form') await saveCloudSettings(event.target);
+    else await applyCloudSelection(event.target);
+    return;
+  }
   if (!['note-form', 'link-form'].includes(event.target.id)) return;
   event.preventDefault();
   if (event.target.id === 'link-form') {
@@ -1302,7 +1326,7 @@ dialog.addEventListener('submit', async event => {
     const previousTimes = state.noteUpdatedAt;
     state.notes = { ...state.notes, [key]: saved };
     state.noteUpdatedAt = { ...state.noteUpdatedAt, [key]: Math.max(Date.now(), stamp + 1) };
-    try { await saveLocal(); } catch {
+    try { await saveLocal(); scheduleCloudSend(); } catch {
       state.notes = previousNotes;
       state.noteUpdatedAt = previousTimes;
       return;
@@ -1313,10 +1337,19 @@ dialog.addEventListener('submit', async event => {
   announce('Комментарий сохранён.');
 });
 
+dialog.addEventListener('change', event => {
+  const { syncAll } = event.target.dataset;
+  if (syncAll === 'incoming' || syncAll === 'outgoing') {
+    for (const input of dialog.querySelectorAll(`input[name="${syncAll}"]`)) input.checked = event.target.checked;
+  }
+});
+
 async function start() {
   try {
     const { record, media } = await readWorkspace();
     if (record) applyWorkspace(record, media);
+    const settings = await techniqueStorage('readonly', store => store.get(syncSettingsKey));
+    if (settings?.token && syncOrigin(settings.origin || '')) cloud.settings = settings;
   } catch {
     announce('Локальное хранилище браузера недоступно.');
   }
@@ -1329,9 +1362,17 @@ async function start() {
     if (typeof view.movement === 'string') analyticsSelection.movement = view.movement;
   }
   render();
+  scheduleCloudSend();
+  window.addEventListener('online', scheduleCloudSend);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      scheduleCloudSend();
+      if (state.screen === 'garmin' && !state.draft) listGarminActivities(false);
+    }
+  });
   if (Number.isFinite(view?.scroll)) requestAnimationFrame(() => window.scrollTo(0, view.scroll));
   installAppUpdater({
-    canRefresh: manual => !state.busy && !state.techniqueJob && !state.draft && !dialog.open &&
+    canRefresh: manual => !state.busy && !cloud.busy && !state.techniqueJob && !state.draft && !dialog.open &&
       (manual || (state.screen !== 'workout' && !document.activeElement?.matches('input, select, textarea'))),
     async saveView() {
       await writes;

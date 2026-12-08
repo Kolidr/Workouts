@@ -216,6 +216,7 @@ function cleanGarminRows(rows, program, fail) {
     });
     return {
       id: row.id, date: row.date, day: row.day, startedAt: number(row.startedAt), updatedAt: number(row.updatedAt) ?? 0,
+      ...(/^[1-9]\d{0,19}$/.test(row.garminActivityId || '') ? { garminActivityId: String(row.garminActivityId) } : {}),
       variants, performed, mapping: row.mapping, initialRest: number(row.initialRest), sets: row.sets.map(set => {
         if (!isObject(set)) fail();
         return { weight: number(set.weight), reps: number(set.reps), rest: number(set.rest), kind: set.kind === 'warm' ? 'warm' : 'work' };
@@ -359,13 +360,13 @@ function alignProgramRecord(record, source, target) {
 
 function portableGarminWorkouts(rows, program) {
   return rows.map(row => {
-    const { id, date, day, updatedAt, initialRest, sets, mapping } = row;
+    const { id, date, day, updatedAt, initialRest, sets, mapping, garminActivityId } = row;
     const exercises = [...new Set(mapping)].filter(position => position >= 0).map(position => {
       const slot = program.days[day][position];
       const movement = row.performed?.[position] || describeMovement(slot, row.variants?.[position]);
       return { position, slotId: slot.id, movement };
     });
-    return { id, date, day, updatedAt, startedAt: garminStart(row), initialRest, sets, mapping, exercises };
+    return { id, date, day, updatedAt: updatedAt || 0, startedAt: garminStart(row), initialRest, sets, mapping, exercises, garminActivityId };
   });
 }
 

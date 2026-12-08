@@ -446,6 +446,17 @@ select {
 .garmin-workout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--line); padding: 10px 0; }
 .garmin-workout time { font-weight: 650; }
 .garmin-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.sync-action-row { display: flex; flex-wrap: wrap; gap: 7px; margin: 8px 0; }
+.cloud-form { display: grid; gap: 10px; }
+.cloud-form > label { font-size: .85rem; }
+.cloud-form :is(input[type="url"], input[type="password"]) {
+  display: block; width: 100%; margin-top: 4px; min-height: 41px; padding: 8px 10px;
+  background: var(--background); color: var(--text); border: 1px solid var(--line); border-radius: 9px;
+}
+.cloud-checkbox { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; font-size: .83rem; overflow-wrap: anywhere; }
+.cloud-checkbox input { flex: none; margin: .26em 0 0; accent-color: var(--red); }
+.cloud-selection { min-width: 0; width: 100%; max-height: 25vh; overflow: auto; margin: 0; border: 1px solid var(--line); border-radius: 9px; }
+.cloud-selection p { color: var(--secondary); font-size: .83rem; }
 .data-panel { justify-content: space-between; margin-top: 10px; }
 
 dialog {
