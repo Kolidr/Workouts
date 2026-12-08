@@ -99,15 +99,54 @@ function noteTimes(raw, notes) {
   }));
 }
 
-function mergeExerciseNotes(current, incoming) {
+function mergeExerciseNotes(current, incoming, preferIncomingOnTie = false) {
   const notes = { ...current.notes };
   const noteUpdatedAt = noteTimes(current.noteUpdatedAt, notes);
   for (const [key, stamp] of Object.entries(noteTimes(incoming.noteUpdatedAt, incoming.notes || {}))) {
-    if (Object.hasOwn(notes, key) && noteUpdatedAt[key] >= stamp) continue;
+    if (Object.hasOwn(notes, key) && (noteUpdatedAt[key] > stamp ||
+        (noteUpdatedAt[key] === stamp && !preferIncomingOnTie))) continue;
     notes[key] = incoming.notes[key];
     noteUpdatedAt[key] = stamp;
   }
   return { notes, noteUpdatedAt };
+}
+
+function progressStamps(raw, program) {
+  return Object.fromEntries(Object.entries(isObject(raw) ? raw : {}).filter(([key, time]) => {
+    if (!/^\d+-\d+-\d+-\d+$/.test(key) || !Number.isSafeInteger(time) || time < 0) return false;
+    const [day, slot, variant, set] = key.split('-').map(Number);
+    const move = program.days[day]?.[slot];
+    return move && variant <= move.variants.length && set < move.warm + move.work + Number(move.optional);
+  }));
+}
+
+function portableSetChecks(record) {
+  const stamps = progressStamps(record.progressUpdatedAt, record.program);
+  for (const [key, active] of Object.entries(record.progress || {})) {
+    for (const set of Object.keys(active)) stamps[`${key}-${set}`] ??= 0;
+  }
+  return Object.entries(stamps).flatMap(([key, updatedAt]) => {
+    const [day, slot, variant, set] = key.split('-').map(Number);
+    const move = record.program.days[day]?.[slot];
+    if (!move || variant > move.variants.length || set >= move.warm + move.work + Number(move.optional)) return [];
+    return [{ day, movementId: movementChoice(move, variant).id, set,
+      status: record.progress?.[`${day}-${slot}-${variant}`]?.[set] || '', updatedAt }];
+  });
+}
+
+function localSetCheck(row, program) {
+  const day = program.days[row?.day];
+  if (!day || !Number.isInteger(row.day) || typeof row.movementId !== 'string' ||
+      !Number.isInteger(row.set) || row.set < 0 || !['', 'done', 'skipped'].includes(row.status) ||
+      !Number.isSafeInteger(row.updatedAt) || row.updatedAt < 0) return null;
+  for (const [slot, move] of day.entries()) {
+    const variant = [move, ...move.variants].findIndex(item =>
+      item.id === row.movementId || item.previousIds?.includes(row.movementId));
+    if (variant !== -1 && row.set < move.warm + move.work + Number(move.optional)) {
+      return { key: `${row.day}-${slot}-${variant}`, movementId: movementChoice(move, variant).id };
+    }
+  }
+  return null;
 }
 
 function unpackDocument(document) {
@@ -182,6 +221,13 @@ function validGarminDate(date) {
   if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
   const value = new Date(`${date}T00:00:00Z`);
   return Number.isFinite(value.getTime()) && value.toISOString().slice(0, 10) === date;
+}
+
+const garminActivityKey = /^[1-9]\d{0,19}$/;
+
+function cleanGarminVisibility(raw) {
+  return Object.fromEntries(Object.entries(isObject(raw) ? raw : {}).filter(([id, row]) =>
+    garminActivityKey.test(id) && typeof row?.hidden === 'boolean' && Number.isSafeInteger(row.updatedAt) && row.updatedAt >= 0));
 }
 
 function garminStart(row) {
@@ -277,6 +323,7 @@ function cleanSnapshot(raw, program, knownIds, fail) {
   const links = Object.fromEntries(Object.entries(stringEntries(raw.links)).filter(([id, url]) => knownIds.has(id) && cleanLink(url)));
   const notes = cleanExerciseNotes(raw.notes, program);
   return { ...mergeGarmin({ imported, garminDeleted }, { imported: [] }), variants: variantChoices, progress, focus,
+    progressUpdatedAt: progressStamps(raw.progressUpdatedAt, program), garminVisibility: cleanGarminVisibility(raw.garminVisibility),
     notes, noteUpdatedAt: noteTimes(raw.noteUpdatedAt, notes), links,
     updatedAt: Number.isFinite(raw.updatedAt) && raw.updatedAt >= 0 ? raw.updatedAt : 0 };
 }
@@ -353,6 +400,7 @@ function alignProgramRecord(record, source, target) {
   return {
     ...record, variants, imported, notes, noteUpdatedAt,
     progress: remap(record.progress, (first, second) => ({ ...first, ...second })),
+    progressUpdatedAt: remap(record.progressUpdatedAt || {}, Math.max),
     focus: remap(record.focus, first => first),
     links
   };
@@ -370,12 +418,16 @@ function portableGarminWorkouts(rows, program) {
   });
 }
 
-function garminBackupDocument(record) {
-  return new Blob([JSON.stringify({
+function portableGarminArchive(record) {
+  return {
     format: garminBackupFormat, version: 1, programId: record.program.id,
     workouts: portableGarminWorkouts(record.imported, record.program), deleted: record.garminDeleted || [],
     notes: portableExerciseNotes(record, record.program)
-  })], { type: 'application/json' });
+  };
+}
+
+function garminBackupDocument(record) {
+  return new Blob([JSON.stringify(portableGarminArchive(record))], { type: 'application/json' });
 }
 
 function portableExerciseNotes(record, program) {

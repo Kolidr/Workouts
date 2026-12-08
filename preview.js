@@ -2,9 +2,9 @@ const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const notice = document.querySelector('#notice');
 const state = {
-  screen: 'programs', day: 0, exercise: 0, progress: {}, focus: {}, notes: {}, noteUpdatedAt: {}, variants: {}, links: {},
+  screen: 'programs', day: 0, exercise: 0, progress: {}, progressUpdatedAt: {}, focus: {}, notes: {}, noteUpdatedAt: {}, variants: {}, links: {},
   draft: null, imported: [], importError: '', fileRequest: 0, program: null, media: {}, revision: 0, updatedAt: 0,
-  pendingRestore: null, pendingGarmin: null, garminDeleted: [], busy: false, techniqueJob: null
+  pendingRestore: null, pendingGarmin: null, garminDeleted: [], garminVisibility: {}, busy: false, techniqueJob: null
 };
 let days = [];
 let writes = Promise.resolve();
@@ -82,8 +82,8 @@ function restTime(seconds) {
 }
 
 function workspaceRecord() {
-  const { program, notes, noteUpdatedAt, variants, imported, garminDeleted, progress, focus, links, updatedAt } = state;
-  return { program, notes, noteUpdatedAt, variants, imported, garminDeleted, progress, focus, links, updatedAt };
+  const { program, notes, noteUpdatedAt, variants, imported, garminDeleted, garminVisibility, progress, progressUpdatedAt, focus, links, updatedAt } = state;
+  return { program, notes, noteUpdatedAt, variants, imported, garminDeleted, garminVisibility, progress, progressUpdatedAt, focus, links, updatedAt };
 }
 
 function saveLocal() {
@@ -108,6 +108,8 @@ function applyWorkspace(record, media) {
   state.revision = record.revision;
   state.updatedAt = record.updatedAt || 0;
   for (const key of ['variants', 'progress', 'focus', 'links']) state[key] = record[key] || {};
+  state.progressUpdatedAt = progressStamps(record.progressUpdatedAt, record.program);
+  state.garminVisibility = cleanGarminVisibility(record.garminVisibility);
   state.notes = cleanExerciseNotes(record.notes, record.program);
   state.noteUpdatedAt = noteTimes(record.noteUpdatedAt, state.notes);
   Object.assign(state, mergeGarmin({ imported: record.imported || [], garminDeleted: record.garminDeleted }, { imported: [] }));
@@ -598,20 +600,29 @@ function loadDraft(workout, programSelected = false) {
   document.querySelector(programSelected ? '#fit-day' : '#fit-program').focus();
 }
 
+function setCheckTime(key, set, time = Date.now()) {
+  const id = `${key}-${set}`;
+  state.progressUpdatedAt[id] = Math.max(time, (state.progressUpdatedAt[id] ?? -1) + 1);
+}
+
 function updatePlan(action, index) {
+  if (state.busy) return;
   const item = exercise();
   const { key, statuses, active, pending } = progressFor(item);
   if (action === 'select-set') state.focus[key] = index;
   if (action === 'undo-set') {
+    setCheckTime(key, index);
     delete statuses[index];
     state.focus[key] = index;
   }
   if ((action === 'mark' || action === 'skip-set') && active !== undefined) {
+    setCheckTime(key, active);
     state.progress[key] = statuses;
     statuses[active] = action === 'mark' ? 'done' : 'skipped';
     state.focus[key] = pending.find(position => position > active);
   }
   if (action === 'confirm-reset-exercise') {
+    for (const set of Object.keys(statuses)) setCheckTime(key, set);
     delete state.progress[key];
     delete state.focus[key];
   }
@@ -621,7 +632,7 @@ function updatePlan(action, index) {
     ? document.querySelector(`.set-picker[data-index="${next}"]`)
     : document.querySelector(`.plan-actions [data-action="${action === 'skip-set' ? 'skip-set' : 'mark'}"]:not(:disabled)`);
   nextControl?.focus({ preventScroll: true });
-  saveLocal();
+  saveLocal().then(() => { if (action !== 'select-set') scheduleCloudSync(); }).catch(() => {});
 }
 
 function openedImportExercises() {
@@ -668,6 +679,8 @@ function mergeRecords(current, incoming) {
   const later = incoming.updatedAt >= current.updatedAt ? incoming : current;
   for (const key of ['variants', 'links']) merged[key] = { ...current[key], ...incoming[key], ...later[key] };
   merged.progress = later.progress;
+  merged.progressUpdatedAt = later.progressUpdatedAt;
+  merged.garminVisibility = { ...current.garminVisibility, ...incoming.garminVisibility, ...later.garminVisibility };
   merged.focus = later.focus;
   return merged;
 }
@@ -678,7 +691,8 @@ async function restoreWorkspace(merge) {
   state.busy = true;
   try {
     await writes;
-    const blank = { notes: {}, noteUpdatedAt: {}, links: {}, variants: {}, progress: {}, focus: {}, imported: [], garminDeleted: [], updatedAt: 0 };
+    const blank = { notes: {}, noteUpdatedAt: {}, links: {}, variants: {}, progress: {}, progressUpdatedAt: {},
+      focus: {}, imported: [], garminDeleted: [], garminVisibility: {}, updatedAt: 0 };
     const incoming = pending.snapshot || blank;
     const keepProgram = merge && (state.program.edition || 1) > pending.program.edition;
     const program = keepProgram ? state.program : pending.program;
@@ -692,6 +706,7 @@ async function restoreWorkspace(merge) {
     state.screen = 'programs';
     dialog.close();
     render();
+    scheduleCloudSync();
     announce('Данные загружены.');
   } catch (error) {
     announce(error.message);
@@ -743,14 +758,41 @@ async function readGarminBackup(file) {
   }
 }
 
-async function commitGarmin(incoming, send = true) {
+function mergeSetChecks(checks) {
+  const progress = structuredClone(state.progress);
+  const progressUpdatedAt = { ...state.progressUpdatedAt };
+  for (const row of checks) {
+    const local = localSetCheck(row, state.program);
+    if (!local) continue;
+    const id = `${local.key}-${row.set}`;
+    if ((progressUpdatedAt[id] ?? -1) > row.updatedAt) continue;
+    progressUpdatedAt[id] = row.updatedAt;
+    const slots = progress[local.key] || {};
+    if (row.status) slots[row.set] = row.status;
+    else delete slots[row.set];
+    if (Object.keys(slots).length) progress[local.key] = slots;
+    else delete progress[local.key];
+  }
+  return { progress, progressUpdatedAt };
+}
+
+async function commitGarmin(incoming, send = true, fromCloud = false) {
   if (state.busy) return false;
   state.busy = true;
-  const before = { imported: state.imported, garminDeleted: state.garminDeleted, notes: state.notes, noteUpdatedAt: state.noteUpdatedAt };
-  Object.assign(state, mergeGarmin(before, incoming), mergeExerciseNotes(before, incoming));
+  const before = { imported: state.imported, garminDeleted: state.garminDeleted, notes: state.notes, noteUpdatedAt: state.noteUpdatedAt,
+    progress: state.progress, progressUpdatedAt: state.progressUpdatedAt, garminVisibility: state.garminVisibility };
+  Object.assign(state, mergeGarmin(before, incoming), mergeExerciseNotes(before, incoming, fromCloud));
+  if (incoming.checks?.length) Object.assign(state, mergeSetChecks(incoming.checks));
+  if (incoming.visibility?.length) {
+    const visibility = { ...state.garminVisibility };
+    for (const { id, hidden, updatedAt } of incoming.visibility) {
+      if ((visibility[id]?.updatedAt ?? -1) <= updatedAt) visibility[id] = { hidden, updatedAt };
+    }
+    state.garminVisibility = visibility;
+  }
   try {
     await saveLocal();
-    if (send) scheduleCloudSend();
+    if (send) scheduleCloudSync();
     return true;
   } catch {
     Object.assign(state, before);
@@ -944,11 +986,22 @@ document.addEventListener('click', async event => {
     case 'cloud-review':
       await reviewCloudSync();
       return;
+    case 'cloud-sync-now':
+      control.disabled = true;
+      try { await queueCloudSync(true); } finally { control.disabled = false; }
+      return;
     case 'cloud-garmin-key':
       if (cloud.settings) openGarminKeySettings();
       return;
     case 'cloud-garmin-refresh': case 'cloud-garmin-more':
       await listGarminActivities(action === 'cloud-garmin-more');
+      return;
+    case 'cloud-toggle-hidden':
+      cloud.showHidden = !cloud.showHidden;
+      render(false);
+      return;
+    case 'cloud-hide-garmin': case 'cloud-show-garmin':
+      await setGarminVisibility(control.dataset.record, action === 'cloud-hide-garmin');
       return;
     case 'cloud-load-garmin':
       await loadGarminActivity(control.dataset.record);
@@ -1017,21 +1070,30 @@ document.addEventListener('click', async event => {
         ${button('Завершить тренировку', 'confirm-finish-day', 'primary')}`);
       return;
     case 'confirm-finish-day': {
+      if (state.busy) return;
       const progress = state.progress;
+      const progressUpdatedAt = state.progressUpdatedAt;
       const focus = state.focus;
       const keep = entries => Object.fromEntries(Object.entries(entries).filter(([key]) => !key.startsWith(`${state.day}-`)));
       control.disabled = true;
+      state.progressUpdatedAt = { ...progressUpdatedAt };
+      const time = Date.now();
+      for (const [key, statuses] of Object.entries(progress)) {
+        if (key.startsWith(`${state.day}-`)) for (const set of Object.keys(statuses)) setCheckTime(key, set, time);
+      }
       state.progress = keep(progress);
       state.focus = keep(focus);
       try {
         await saveLocal();
       } catch {
         state.progress = progress;
+        state.progressUpdatedAt = progressUpdatedAt;
         state.focus = focus;
         control.disabled = false;
         return;
       }
       dialog.close();
+      scheduleCloudSync();
       state.exercise = 0;
       state.screen = 'days';
       announce('Тренировка завершена.');
@@ -1048,6 +1110,7 @@ document.addEventListener('click', async event => {
     }
     case 'cancel-fit-edit':
       state.draft = null;
+      scheduleCloudSync();
       break;
     case 'delete-garmin': {
       const workout = state.imported.find(row => row.id === control.dataset.record);
@@ -1120,7 +1183,7 @@ document.addEventListener('click', async event => {
       await exportGarmin();
       return;
     case 'confirm-garmin-restore':
-      if (state.pendingGarmin && await commitGarmin(state.pendingGarmin, false)) {
+      if (state.pendingGarmin && await commitGarmin(state.pendingGarmin)) {
         state.pendingGarmin = null;
         dialog.close();
         announce('Тренировки и заметки синхронизированы.');
@@ -1334,7 +1397,7 @@ dialog.addEventListener('submit', async event => {
     const previousTimes = state.noteUpdatedAt;
     state.notes = { ...state.notes, [key]: saved };
     state.noteUpdatedAt = { ...state.noteUpdatedAt, [key]: Math.max(Date.now(), stamp + 1) };
-    try { await saveLocal(); scheduleCloudSend(); } catch {
+    try { await saveLocal(); scheduleCloudSync(); } catch {
       state.notes = previousNotes;
       state.noteUpdatedAt = previousTimes;
       return;
@@ -1352,12 +1415,17 @@ dialog.addEventListener('change', event => {
   }
 });
 
+dialog.addEventListener('close', scheduleCloudSync);
+
 async function start() {
   try {
     const { record, media } = await readWorkspace();
     if (record) applyWorkspace(record, media);
     const settings = await techniqueStorage('readonly', store => store.get(syncSettingsKey));
-    if (settings?.token && syncOrigin(settings.origin || '')) cloud.settings = settings;
+    if (settings?.token && syncOrigin(settings.origin || '')) {
+      cloud.settings = settings.modeVersion === 2 ? settings : { ...settings, auto: true, modeVersion: 2 };
+      if (settings.modeVersion !== 2) await techniqueStorage('readwrite', store => store.put(cloud.settings, syncSettingsKey));
+    }
   } catch {
     announce('Локальное хранилище браузера недоступно.');
   }
@@ -1370,11 +1438,13 @@ async function start() {
     if (typeof view.movement === 'string') analyticsSelection.movement = view.movement;
   }
   render();
-  scheduleCloudSend();
-  window.addEventListener('online', scheduleCloudSend);
+  scheduleCloudSync();
+  window.setInterval(() => { if (!document.hidden) scheduleCloudSync(); }, syncInterval);
+  window.addEventListener('online', scheduleCloudSync);
+  window.addEventListener('pageshow', scheduleCloudSync);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-      scheduleCloudSend();
+      scheduleCloudSync();
       if (state.screen === 'garmin' && !state.draft) listGarminActivities(false);
     }
   });
